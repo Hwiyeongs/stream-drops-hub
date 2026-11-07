@@ -126,11 +126,36 @@ test('CHZZK avoids serial coupon fetches and preserves an issued valid coupon af
   const result = await fetchChzzkDrops();
   assert.equal(result.drops.length, 1); assert.equal(result.drops[0].couponCode, null);
 });
+test('SOOP code confirmation sends both IDs from the selected inventory card', async () => {
+  soopAvailable = [{ itemCodeIdx: '902', itemIdx: '310', itemName: 'Drop', expDate: '2099-01-01' }];
+  const requests = [];
+  globalThis.fetch = async (url, options) => {
+    if (!url.endsWith('get_drops_use_info.php')) return mockFetch(url, options);
+    const body = JSON.parse(options.body);
+    requests.push(body);
+    if (body.itemCodeIdx !== '902' || body.itemIdx !== '310') return new Response(null, { status: 400 });
+    return json({ data: { itemCode: 'SOOP-CODE' } });
+  };
+  await fetchAllDrops();
+  const result = await worker.handleMessage({ type: 'CLAIM_DROP', id: 'soop_inv_902' });
+  assert.deepEqual(requests, [{ itemCodeIdx: '902', itemIdx: '310' }]);
+  assert.equal(result.itemCode, 'SOOP-CODE');
+  assert.equal((await storage.getHandledDropsLog()).soop_inv_902.couponCode, 'SOOP-CODE');
+  assert.equal((await storage.getCachedDrops()).drops.some(drop => drop.id === 'soop_inv_902'), false);
+});
+test('SOOP cards without the item ID keep the reward and do not submit a malformed claim', async () => {
+  const drop = { ...coupon('soop_inv_902'), platform: 'soop', itemCodeIdx: '902' };
+  await storage.saveCachedDrops([drop], {});
+  globalThis.fetch = () => assert.fail('No request should be sent without both IDs');
+  await assert.rejects(worker.handleMessage({ type: 'CLAIM_DROP', id: drop.id }), /공식 보관함/);
+  assert.equal((await storage.getCachedDrops()).drops[0].id, drop.id);
+  assert.equal((await storage.getHandledDropsLog())[drop.id], undefined);
+});
 test('missing CHZZK and SOOP coupon codes fail without hiding or logging', async () => {
   mode = 'coupon-missing';
   await storage.saveCachedDrops([coupon()], {});
   await assert.rejects(claimUnifiedDrop(coupon()), /쿠폰 코드/);
-  await assert.rejects(claimSoopDrop(1), /쿠폰 코드/);
+  await assert.rejects(claimSoopDrop(1, 2), /쿠폰 코드/);
   assert.equal(Object.keys(await storage.getHandledDropsLog()).length, 0);
   assert.equal((await storage.getCachedDrops()).drops.length, 1);
 });

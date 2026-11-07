@@ -55,7 +55,7 @@ export async function claimUnifiedDrop(drop) {
     let code = drop.couponCode;
     if (!code) {
       if (drop.platform === 'chzzk') code = await fetchChzzkCouponCode(drop.rewardNo);
-      else if (drop.platform === 'soop') code = (await claimSoopDrop(drop.itemCodeIdx)).itemCode;
+      else if (drop.platform === 'soop') code = (await claimSoopDrop(drop.itemCodeIdx, drop.itemIdx)).itemCode;
       else throw new Error('지원하지 않는 쿠폰 플랫폼입니다.');
     }
     if (typeof code !== 'string' || !code.trim()) throw new Error('쿠폰 코드를 확인하지 못했습니다. 다시 시도해 주세요.');

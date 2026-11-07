@@ -152,6 +152,7 @@ export async function fetchSoopDrops() {
           claimable: true,
           couponCode: couponCode,
           itemCodeIdx: idx,
+          itemIdx: item.itemIdx,
           isCoupon: true,
           campaignUrl: SOOP_INVENTORY_URL,
           expDate: item.useExpDate || item.expDate || null,
@@ -176,7 +177,11 @@ export async function fetchSoopDrops() {
   }
 }
 
-export async function claimSoopDrop(itemCodeIdx) {
+export async function claimSoopDrop(itemCodeIdx, itemIdx) {
+  // The official inventory sends both IDs, with the original server values.
+  if (!itemCodeIdx || !itemIdx) {
+    throw new Error('SOOP 보상 정보가 부족합니다. 허브를 새로고침하거나 공식 보관함에서 코드를 확인해 주세요.');
+  }
   const res = await fetchWithTimeout(
     `${SOOP_API_BASE}/get_drops_use_info.php`,
     {
@@ -185,7 +190,7 @@ export async function claimSoopDrop(itemCodeIdx) {
       headers: {
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({ itemCodeIdx }),
+      body: JSON.stringify({ itemCodeIdx, itemIdx }),
     },
     5000
   );
