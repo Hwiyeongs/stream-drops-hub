@@ -1,7 +1,7 @@
 import { COLLECT_ALARM, ensureCollectorAlarm, checkCollector } from '../src/services/auto-collector.js';
 import { fetchCampaignCatalog } from '../src/services/collector-plans.js';
 import { registerTwitchHeaderCapture } from '../src/services/twitch-headers.js';
-import { LIVE_ALARM, ensureLiveAlarm, checkLiveMonitor, openLiveNotification } from '../src/services/live-monitor.js';
+import { LIVE_ALARM, ensureLiveAlarm, checkLiveMonitor, openLiveNotification, sameLiveUrl } from '../src/services/live-monitor.js';
 import { fetchAllDrops, claimUnifiedDrop } from '../src/services/aggregator.js';
 import { getSettings, saveSettings, initializeStorage, getCachedDrops, getHandledDropsLog, recordHandledDrop, getTwitchStatusReport, getHiddenDrops, hideDrop, restoreDrop } from '../src/services/storage.js';
 import { isRewardVisible } from '../src/services/reward-visibility.js';
@@ -171,6 +171,17 @@ export async function handleMessage(message) {
   }
 }
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message?.type === 'CHECK_TWITCH_AUDIO_TAB' && sender.id === chrome.runtime.id &&
+      sender.frameId === 0 && sender.tab?.id && /^https:\/\/(?:www\.)?twitch\.tv\//i.test(sender.url)) {
+    chrome.storage.local.get(['settings', 'collectorState']).then(async ({ settings, collectorState }) => {
+      const owner = collectorState?.twitch;
+      if (!settings?.autoCollectTwitch || owner?.userStopped || owner?.tabId !== sender.tab.id ||
+          !sameLiveUrl(owner.url, sender.url)) return false;
+      const tab = await chrome.tabs.get(owner.tabId);
+      return tab.mutedInfo?.muted === true && !tab.pendingUrl && sameLiveUrl(owner.url, tab.url);
+    }).then(allowed => sendResponse({ allowed }), () => sendResponse({ allowed: false }));
+    return true;
+  }
   // Only this extension's own pages may trigger claims/settings writes.
   if (sender.id !== chrome.runtime.id || !sender.url?.startsWith(chrome.runtime.getURL(''))) {
     sendResponse({ success: false, error: '허용되지 않은 요청입니다.' });

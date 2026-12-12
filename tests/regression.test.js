@@ -391,6 +391,27 @@ test('durable batch resumes saved remaining IDs and records both success and fai
   assert.equal(data.batchJob.status, 'complete'); assert.equal(data.batchJob.successCount, 1);
   assert.equal(data.batchJob.errors.length, 1); assert.equal(data['handled:c1'].couponCode, 'PERSISTED');
 });
+test('Twitch audio repair requires the enabled collector, same channel, owned tab and browser mute', async t => {
+  const url = 'https://www.twitch.tv/streamer';
+  const tab = { id: 25, url, mutedInfo: { muted: true } };
+  const original = chrome.tabs.get;
+  t.after(() => { chrome.tabs.get = original; });
+  chrome.tabs.get = async () => tab;
+  data.settings.autoCollectTwitch = true;
+  data.collectorState = { twitch: { tabId: 25, url } };
+  const allowed = async (id = 25) => (await new Promise(resolve => listeners.message(
+    { type: 'CHECK_TWITCH_AUDIO_TAB' }, { id: 'test', frameId: 0, tab: { id }, url }, resolve))).allowed;
+  assert.equal(await allowed(), true);
+  assert.equal(await allowed(27), false);
+  tab.mutedInfo.muted = false;
+  assert.equal(await allowed(), false);
+  tab.mutedInfo.muted = true;
+  tab.pendingUrl = 'https://www.twitch.tv/other';
+  assert.equal(await allowed(), false);
+  delete tab.pendingUrl;
+  data.settings.autoCollectTwitch = false;
+  assert.equal(await allowed(), false);
+});
 test('worker rejects website messages and accepts own extension pages only', () => {
   let response;
   assert.equal(listeners.message({ type: 'CLAIM_DROP' }, { id: 'test', tab: { id: 1 }, url: 'https://www.twitch.tv/' }, res => { response = res; }), false);

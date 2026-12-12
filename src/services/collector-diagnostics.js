@@ -15,6 +15,7 @@ export const EVENT_LABELS = {
 const PLAYBACK = new Set(['playing', 'paused', 'blocked', 'stalled', 'missing', 'loading', 'discarded',
   'navigation', 'cancelled', 'interrupted', 'error', 'injection_error']);
 export const REASON_LABELS = { NotAllowedError: '브라우저 자동재생 차단', AutoplayUnmutePaused: '플레이어 음소거 해제 후 재생 중지',
+  PlayerMuted: '플레이어 음소거 해제 실패', TabMuteFailed: '탭 음소거 실패',
   BrowserGestureUnavailable: '브라우저 재생 권한 사용 불가', BrowserGestureFailed: '브라우저 재생 시작 실패',
   RecoveryFailure: '재생 복구 실패', AUTH_REQUIRED: '로그인·계정 연결 또는 인증 확인 필요', NETWORK_FAILURE: '서버 연결 실패',
   RESPONSE_FORMAT: '서버 응답 형식 확인 필요', HTTP_ERROR: '서버 요청 오류', UNKNOWN_ERROR: '원인을 확인할 수 없는 처리 오류' };
@@ -107,6 +108,7 @@ export async function getCollectorStatusReport(now = Date.now()) {
       tabOpen, tabOwned, tabMuted, userStopped: state.userStopped === true,
       progressObservationStartedAt: finite(state.progressAt), stalledSince: finite(state.stalledSince),
       playback: { state: PLAYBACK.has(state.diagnostic?.state) ? state.diagnostic.state : null,
+        playerSilent: typeof state.diagnostic?.playerSilent === 'boolean' ? state.diagnostic.playerSilent : null,
         reason: REASONS.has(state.diagnostic?.reason) ? state.diagnostic.reason : null,
         checkedAt: finite(state.diagnostic?.checkedAt),
         recovery: ['foreground', 'background', 'background-check'].includes(state.diagnostic?.recovery) ? state.diagnostic.recovery : null },

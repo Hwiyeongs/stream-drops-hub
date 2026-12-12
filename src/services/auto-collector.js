@@ -50,6 +50,7 @@ export async function controlVideo(expectedUrl, start = false, platform = 'chzzk
   };
   refreshRoots();
   const query = selector => roots.map(root => root.querySelector?.(selector)).find(Boolean);
+  const twitchRoot = '[data-a-target="video-player"],.video-player';
   const findVideo = () => {
     refreshRoots();
     // CHZZK can render an ad video beside the actual PZP live player.
@@ -59,18 +60,85 @@ export async function controlVideo(expectedUrl, start = false, platform = 'chzzk
       const r = v.getBoundingClientRect(); return r.width > 120 && r.height > 80;
     }).sort((a, b) => b.clientWidth * b.clientHeight - a.clientWidth * a.clientHeight);
     const primary = platform === 'chzzk' ? videos.find(v => v.matches?.("video[data-role='videoEl']")) :
-      platform === 'twitch' ? videos.find(v => v.closest?.('[data-a-target="video-player"],.video-player__container,.video-player')) : null;
+      platform === 'twitch' ? [...visible, ...videos].find(v => v.closest?.(twitchRoot + ',.video-player__container')) : null;
     // A single player can report zero layout size while its window is occluded.
     return primary ||
       visible[0] || (videos.length === 1 ? videos[0] : null);
   };
   let video = findVideo();
-  const restorePlayerSound = () => {
-    if (!video) return;
-    video.defaultMuted = false;
-    video.muted = false;
-    if (video.volume === 0) video.volume = 1;
+  // Twitch can keep its own mute state even when HTMLMediaElement.muted is false.
+  const twitchAudio = media => {
+    if (!media || platform !== 'twitch') return {};
+    const root = media.closest?.('[data-a-target="video-player"]') || media.closest?.('.video-player');
+    const control = selector => root?.querySelector ? root.querySelector(selector) : query(selector);
+    const button = control('[data-a-target="player-mute-unmute-button"]');
+    const label = (button?.getAttribute?.('aria-label') || button?.title || '').trim();
+    const unmute = /^(?:unmute\b|음소거\s*해제|소리\s*켜기)/i.test(label);
+    const slider = control('input[data-a-target="player-volume-slider"]');
+    const zero = !!slider && slider.value !== '' && Number(slider.value) === 0;
+    return { button, unmute, slider, zero };
   };
+  const silent = (media = video) => {
+    const audio = twitchAudio(media);
+    return media.muted || media.volume === 0 || !!audio.unmute || !!audio.zero;
+  };
+  let lastClick = -Infinity;
+  const restorePlayerSound = (media = video) => {
+    if (!media || !sameLocation(location.href)) return;
+    const { button, unmute, slider, zero } = twitchAudio(media);
+    // Only click an explicit unmute action. A generic toggle can mute a healthy stream.
+    if (unmute && !button.disabled && Date.now() - lastClick > 1500) {
+      lastClick = Date.now();
+      button.click();
+    } else if (zero && !unmute && !slider.disabled) {
+      const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      const max = Number(slider.max) || 1;
+      setValue.call(slider, String((media.volume || 0.25) * max));
+      slider.dispatchEvent(new Event('input', { bubbles: true }));
+      slider.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    if (media.defaultMuted) media.defaultMuted = false;
+    if (media.muted) media.muted = false;
+    if (media.volume === 0) media.volume = platform === 'twitch' ? 0.25 : 1;
+  };
+  // One short-lived watcher per isolated extension world. Recheck tab ownership
+  // and tab mute in the worker before repairing late remutes between alarms.
+  if (platform === 'twitch' && document.addEventListener && globalThis.chrome?.runtime?.id) {
+    globalThis.__dropsHubTwitchAudioStop?.();
+    const controller = new AbortController();
+    const events = ['volumechange', 'playing', 'loadedmetadata', 'visibilitychange'];
+    let timer, lastAttempt = 0;
+    const repair = async () => {
+      timer = null;
+      if (!sameLocation(location.href) || controller.signal.aborted) return stop();
+      const current = findVideo();
+      if (!current || !silent(current)) return;
+      lastAttempt = Date.now();
+      try {
+        const allowed = await chrome.runtime.sendMessage({ type: 'CHECK_TWITCH_AUDIO_TAB' });
+        if (controller.signal.aborted || !allowed?.allowed || !sameLocation(location.href)) return stop();
+        if (findVideo() === current) restorePlayerSound(current);
+      } catch { stop(); }
+    };
+    const schedule = () => {
+      if (!timer) timer = setTimeout(repair, Math.max(200, lastAttempt + 3000 - Date.now()));
+    };
+    const observer = new MutationObserver(records => {
+      if (records.some(record => record.target.matches?.('[data-a-target="player-mute-unmute-button"]'))) schedule();
+    });
+    const expiry = setTimeout(stop, 90000);
+    function stop() {
+      clearTimeout(timer);
+      clearTimeout(expiry);
+      controller.abort();
+      observer.disconnect();
+      if (globalThis.__dropsHubTwitchAudioStop === stop) delete globalThis.__dropsHubTwitchAudioStop;
+    }
+    globalThis.__dropsHubTwitchAudioStop = stop;
+    for (const type of events) document.addEventListener(type, schedule, { capture: true, signal: controller.signal });
+    observer.observe(document, { subtree: true, attributes: true, attributeFilter: ['aria-label'] });
+    window.addEventListener('pagehide', stop, { once: true, signal: controller.signal });
+  }
   if (start && platform === 'chzzk' && (!video || video.paused || video.ended)) {
     // The site's own control can initialize the live player before a video exists.
     const playButton = query('.pzp-brand-playback-button,.pzp-playback-switch');
@@ -87,13 +155,14 @@ export async function controlVideo(expectedUrl, start = false, platform = 'chzzk
       restorePlayerSound();
       playButton.click();
       await new Promise(resolve => setTimeout(resolve, 500));
+      if (!sameLocation(location.href)) return { state: 'navigation' };
       video = findVideo();
     }
   }
   if (!video) return { state: 'missing', reason: 'PlayerVideoMissing', ...visibility() };
   const result = (state, reason = null, deltaSeconds = 0) => ({
     state, reason, ...visibility(), readyState: video.readyState, networkState: video.networkState,
-    paused: video.paused, ended: video.ended, muted: video.muted,
+    paused: video.paused, ended: video.ended, muted: video.muted, playerSilent: silent(),
     deltaSeconds: Math.round(deltaSeconds * 100) / 100,
   });
   // Tab mute is separate from the site's player mute state. A player muted by
@@ -115,7 +184,7 @@ export async function controlVideo(expectedUrl, start = false, platform = 'chzzk
     try {
       await playWithinTimeout();
     } catch (error) {
-      if (error?.name === 'NotAllowedError') {
+      if (platform !== 'twitch' && error?.name === 'NotAllowedError') {
         // Chrome permits muted autoplay even when audible autoplay is blocked.
         // Use that only to start playback, then restore the player's sound.
         video.defaultMuted = true;
@@ -135,13 +204,27 @@ export async function controlVideo(expectedUrl, start = false, platform = 'chzzk
   const before = video.currentTime;
   await new Promise(resolve => setTimeout(resolve, 2500));
   if (!sameLocation(location.href)) return result('navigation');
+  if (platform === 'twitch' && findVideo() !== video) return { state: 'loading', ...visibility() };
   const delta = Math.max(0, video.currentTime - before);
-  restorePlayerSound();
-  if (video.muted || video.volume === 0) return result('blocked', 'PlayerMuted', delta);
+  if (platform === 'twitch' && silent()) {
+    restorePlayerSound();
+    await new Promise(resolve => setTimeout(resolve, 400));
+    if (!sameLocation(location.href)) return result('navigation');
+    if (findVideo() !== video) return { state: 'loading', ...visibility() };
+  } else if (platform !== 'twitch') restorePlayerSound();
+  if (silent()) return result('blocked', 'PlayerMuted', delta);
   return result(!video.paused && !video.ended && delta > 0.1 ? 'playing' : 'stalled', null, delta);
 }
 async function probe(session, start = false, platform = 'chzzk') {
   try {
+    if (platform === 'twitch') {
+      const tab = await ownedTab(session);
+      if (!tab || !sameLiveUrl(session.url, tab.url)) return { state: 'navigation' };
+      if (!tab.mutedInfo?.muted) {
+        const updated = await chrome.tabs.update(tab.id, { muted: true });
+        if (!updated.mutedInfo?.muted) return { state: 'blocked', reason: 'TabMuteFailed' };
+      }
+    }
     const results = await chrome.scripting.executeScript({ target: { tabId: session.tabId }, func: controlVideo, args: [session.url, start, platform] });
     return results?.[0]?.result || { state: 'missing' };
   } catch { return { state: 'injection_error', reason: 'ScriptingFailure' }; }
@@ -505,6 +588,8 @@ async function run() {
           session.failures = playing ? 0 : (session.failures || 0) + 1;
           const reason = playback.reason ? ` (${playback.reason})` : '';
           const detail = playback.state === 'missing' ? '플레이어 미감지 · 로그인/재생 화면 확인 필요'
+            : platform === 'twitch' && playback.reason === 'NotAllowedError' ? '자동재생 차단 · 트위치 방송 탭에서 재생을 눌러 주세요'
+            : playback.reason === 'PlayerMuted' ? '플레이어 음소거 해제 실패 · 다음 확인에서 재시도'
             : playback.reason === 'BrowserGestureUnavailable' ? '브라우저 재생 권한 사용 실패 · 확장 권한/회사 정책 확인 필요'
             : playback.state === 'blocked' ? `재생 시작 차단${reason} · 다음 확인에서 재시도`
             : playback.state === 'injection_error' ? '플레이어 검사 실패 · 다음 확인에서 재시도'

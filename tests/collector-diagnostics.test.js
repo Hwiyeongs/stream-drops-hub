@@ -73,13 +73,16 @@ test('common diagnostics whitelist status, error and playback fields and never c
     queryReason: 'AUTH_REQUIRED', checkedAt: now, campaignsCheckedAt: now, tabId: 1, url: 'private-url',
     diagnostic: { state: 'blocked', reason: 'PRIVATE-REASON', headers: 'PRIVATE-HEADERS' },
     campaigns: [{ id: 'PRIVATE-CAMPAIGN-ID', title: 'Campaign', earned: 1, total: 3 }] },
-    twitch: { twitchUserId: 'PRIVATE-ACCOUNT', url: 'PRIVATE-TWITCH-URL' } };
+    twitch: { twitchUserId: 'PRIVATE-ACCOUNT', url: 'PRIVATE-TWITCH-URL',
+      diagnostic: { playerSilent: true, reason: 'PlayerMuted' } } };
   data.collectorEvents = [{ at: now, platform: 'chzzk', type: 'query_failed', message: 'PRIVATE-MESSAGE',
     reason: 'PRIVATE-REASON', rawHeaders: 'PRIVATE-HEADERS', campaignId: 'PRIVATE-ID' }];
   const report = await getCollectorStatusReport(now);
   assert.equal(report.platforms.chzzk.queryReason, 'AUTH_REQUIRED');assert.equal(report.platforms.chzzk.stale, true);
   assert.equal(report.platforms.chzzk.tabOwned, true);assert.equal(report.platforms.chzzk.tabMuted, true);
   assert.equal(report.platforms.chzzk.playback.reason, null);assert.equal(report.platforms.twitch.playback.state, null);
+  assert.equal(report.platforms.twitch.playback.playerSilent, true);
+  assert.equal(report.platforms.twitch.playback.reason, 'PlayerMuted');
   assert.equal(/PRIVATE|private-url/.test(JSON.stringify(report)), false);
 });
 test('a diagnostic report detects a user-navigated tab without inspecting or controlling another page', async () => {

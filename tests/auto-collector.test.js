@@ -461,6 +461,49 @@ test('Twitch player stays unmuted while its owned tab plays silently',async()=>{
   assert.equal(result.state,'playing');assert.equal(result.muted,false);assert.equal(clicks,1);assert.ok(result.deltaSeconds>2);
  } finally {globalThis.location=originalLocation;globalThis.document=originalDocument;}
 });
+test('Twitch autoplay denial never triggers a muted play attempt', async t => {
+ const {controlVideo}=await import('../src/services/auto-collector.js');
+ const url='https://www.twitch.tv/streamer', attempts=[];
+ const {location,document}=globalThis;
+ t.after(()=>Object.assign(globalThis,{location,document}));
+ const media={paused:true,ended:false,muted:false,defaultMuted:false,volume:0.26,
+  getBoundingClientRect:()=>({width:640,height:360}),
+  async play(){attempts.push(this.muted);throw Object.assign(Error(),{name:'NotAllowedError'});}};
+ globalThis.location={href:url};
+ globalThis.document={querySelectorAll:s=>s==='video'?[media]:[]};
+ const result=await controlVideo(url,true,'twitch');
+ assert.deepEqual(attempts,[false]);
+ assert.equal(result.reason,'NotAllowedError');
+ assert.equal(media.volume,0.26);
+});
+test('Twitch uses the explicit unmute control even when the media element looks audible', async t => {
+ const {controlVideo}=await import('../src/services/auto-collector.js');
+ const url='https://www.twitch.tv/streamer';
+ const {location,document}=globalThis;
+ t.after(()=>Object.assign(globalThis,{location,document}));
+ let clicks=0;
+ const button={getAttribute:()=>clicks?'음소거(m)':'음소거 해제(m)',click(){clicks++;}};
+ const media={paused:false,ended:false,muted:false,volume:0.33,
+  get currentTime(){return Date.now()/1000;},getBoundingClientRect:()=>({width:640,height:360})};
+ globalThis.location={href:url};
+ globalThis.document={querySelectorAll:s=>s==='video'?[media]:[],querySelector:s=>s.includes('mute-unmute')?button:null};
+ const result=await controlVideo(url,false,'twitch');
+ assert.equal(result.state,'playing');assert.equal(result.playerSilent,false);
+ assert.equal(clicks,1);assert.equal(media.volume,0.33);
+});
+test('an advancing Twitch video with a persistent unmute prompt is not healthy',async t=>{
+ const {controlVideo}=await import('../src/services/auto-collector.js');
+ const url='https://www.twitch.tv/streamer';
+ const {location,document}=globalThis;
+ t.after(()=>Object.assign(globalThis,{location,document}));
+ const button={getAttribute:()=>'Unmute (m)',disabled:true};
+ const media={paused:false,ended:false,muted:false,volume:0.4,
+  get currentTime(){return Date.now()/1000;},getBoundingClientRect:()=>({width:640,height:360})};
+ globalThis.location={href:url};
+ globalThis.document={querySelectorAll:s=>s==='video'?[media]:[],querySelector:s=>s.includes('mute-unmute')?button:null};
+ const result=await controlVideo(url,false,'twitch');
+ assert.equal(result.state,'blocked');assert.equal(result.reason,'PlayerMuted');assert.equal(result.playerSilent,true);
+});
 test('a manually unmuted owned Twitch tab is silenced before playback inspection',async()=>{
  data.settings.autoCollectChzzk=false;data.settings.autoCollectTwitch=true;
  await checkCollector();
@@ -629,7 +672,7 @@ test('periodic Twitch check restores a site-muted player and zero volume',async(
  try {
   const result=await (await import('../src/services/auto-collector.js')).controlVideo(url,false,'twitch');
   assert.equal(result.state,'playing');assert.equal(result.muted,false);
-  assert.equal(media.defaultMuted,false);assert.equal(media.volume,1);
+  assert.equal(media.defaultMuted,false);assert.ok(media.volume > 0);
  } finally {globalThis.location=originalLocation;globalThis.document=originalDocument;}
 });
 test('follow-up setting change still runs after an uncaught cycle failure',async()=>{
