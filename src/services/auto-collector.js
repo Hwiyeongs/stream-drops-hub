@@ -231,35 +231,51 @@ async function probe(session, start = false, platform = 'chzzk') {
 }
 // An alarm has no user activation. Chrome may pause on player unmute even
 // with a muted browser tab; use a short gesture-scoped playback evaluation.
-export async function startWithBrowserGesture(session) {
-  if (!/^https:\/\/chzzk\.naver\.com\/live\/[a-f0-9]{32}$/i.test(session?.url || '')) return { state: 'navigation' };
-  const { collectorState } = await chrome.storage.local.get('collectorState');
-  const owner = collectorState?.chzzk;
-  if (owner?.tabId !== session.tabId || owner?.url !== session.url || owner.userStopped) return { state: 'navigation' };
-  if (!chrome.debugger) return { state: 'blocked', reason: 'BrowserGestureUnavailable' };
+const autoplayDenied = playback => playback.state === 'blocked' &&
+  ['NotAllowedError', 'AutoplayUnmutePaused'].includes(playback.reason);
+export async function startWithBrowserGesture(session, platform = 'chzzk') {
+  const allowed = platform === 'chzzk' ? /^https:\/\/chzzk\.naver\.com\/live\/[a-f0-9]{32}$/i :
+    platform === 'twitch' ? /^https:\/\/www\.twitch\.tv\/[a-z0-9_]{1,25}$/i : null;
+  if (!allowed?.test(session?.url) || !validLiveUrl(session.url) || !Number.isInteger(session.tabId)) return { state: 'navigation' };
+  const checkTarget = async () => {
+    const { collectorState } = await chrome.storage.local.get('collectorState');
+    const owner = collectorState?.[platform];
+    if (owner?.tabId !== session.tabId || owner.url !== session.url || owner.userStopped) return { state: 'navigation' };
+    if (!(await getSettings())[flag(platform)]) return { state: 'cancelled' };
+    const tab = await ownedTab(session);
+    if (!tab) return { state: 'navigation' };
+    if (!tab.active) return { state: 'interrupted' };
+    if (tab.discarded || tab.status === 'loading' || !sameLiveUrl(session.url, tab.url)) return { state: 'loading' };
+    if (!tab.mutedInfo?.muted) return { state: 'blocked', reason: 'TabMuteFailed' };
+    return null;
+  };
   const target = { tabId: session.tabId };
   let attached = false;
   try {
-    const tab = await ownedTab(session);
-    if (!tab) return { state: 'navigation' };
-    if (!(await getSettings()).autoCollectChzzk) return { state: 'cancelled' };
-    if (!tab.active) return { state: 'interrupted' };
-    if (tab.status === 'loading' || !sameLiveUrl(session.url, tab.url)) return { state: 'loading' };
-    await chrome.tabs.update(tab.id, { muted: true, autoDiscardable: false });
+    const before = await checkTarget();
+    if (before) return before;
+    if (!chrome.debugger) return { state: 'blocked', reason: 'BrowserGestureUnavailable' };
     await chrome.debugger.attach(target, '1.3');
     attached = true;
-    // Revalidate after attaching; never run playback against a user navigation.
-    const current = await ownedTab(session);
-    if (!current) return { state: 'navigation' };
-    if (!current.active) return { state: 'interrupted' };
-    if (current.status === 'loading' || !sameLiveUrl(session.url, current.url)) return { state: 'loading' };
-    if (!(await getSettings()).autoCollectChzzk) return { state: 'cancelled' };
-    const response = await chrome.debugger.sendCommand(target, 'Runtime.evaluate', {
-      expression: `(${controlVideo.toString()})(${JSON.stringify(session.url)}, true, 'chzzk')`,
-      userGesture: true, awaitPromise: true, returnByValue: true,
-    });
-    return response?.exceptionDetails ? { state: 'blocked', reason: 'BrowserGestureFailed' } :
-      response?.result?.value || { state: 'blocked', reason: 'BrowserGestureFailed' };
+    // Twitch can restart muted just after the first denied play. Retry once
+    // within this attachment, revalidating ownership before each evaluation.
+    const play = async () => {
+      const after = await checkTarget();
+      if (after) return after;
+      const response = await chrome.debugger.sendCommand(target, 'Runtime.evaluate', {
+        expression: `(${controlVideo.toString()})(${JSON.stringify(session.url)}, true, ${JSON.stringify(platform)})`,
+        userGesture: true, awaitPromise: true, returnByValue: true,
+      });
+      return response?.exceptionDetails ? { state: 'blocked', reason: 'BrowserGestureFailed' } :
+        response?.result?.value || { state: 'blocked', reason: 'BrowserGestureFailed' };
+    };
+    const first = await play();
+    if (platform === 'twitch' && (autoplayDenied(first) || first.reason === 'PlayerMuted' ||
+        (first.state === 'stalled' && first.paused))) {
+      await new Promise(resolve => setTimeout(resolve, 800));
+      return await play();
+    }
+    return first;
   } catch {
     return { state: 'blocked', reason: 'BrowserGestureUnavailable' };
   } finally {
@@ -289,14 +305,15 @@ async function startPlayback(session, platform, previousTab, fromBlank = false, 
         session.diagnostic = { platform, ...playback, browserGesture: gestureTried, attempt: attempt + 1, checkedAt: Date.now() };
       } else if (sameLiveUrl(session.url, tab.url)) {
         playback = await probe(session, true, platform);
-        if (platform === 'chzzk' && !gestureTried && playback.hidden !== true &&
-            ['NotAllowedError', 'AutoplayUnmutePaused'].includes(playback.reason)) {
+        if (!gestureTried && playback.hidden !== true && autoplayDenied(playback)) {
           gestureTried = true;
-          playback = await startWithBrowserGesture(session);
+          if (platform === 'twitch') session.lastForegroundRecoveryAt = Date.now();
+          playback = await startWithBrowserGesture(session, platform);
           session.usedBrowserGesture = playback.state === 'playing';
         }
         session.diagnostic = { platform, ...playback, browserGesture: gestureTried, attempt: attempt + 1, checkedAt: Date.now() };
-        if (playback.state === 'playing' || playback.state === 'navigation') break;
+        if (['playing', 'navigation', 'interrupted', 'cancelled'].includes(playback.state)) break;
+        if (platform === 'twitch' && ['BrowserGestureUnavailable', 'TabMuteFailed'].includes(playback.reason)) break;
       }
       if (attempt < 7) await new Promise(resolve => setTimeout(resolve, 1000));
     }
@@ -324,11 +341,11 @@ async function startPlayback(session, platform, previousTab, fromBlank = false, 
   }
   return playback;
 }
-async function recoverChzzk(session, previousPlayback) {
+async function recoverPlayback(session, platform, previousPlayback) {
   if (Date.now() - (session.lastForegroundRecoveryAt || 0) < 10 * 60000) return previousPlayback;
   const settings = await getSettings();
   const tab = await ownedTab(session);
-  if (!settings.autoCollectChzzk) return { state: 'cancelled' };
+  if (!settings[flag(platform)]) return { state: 'cancelled' };
   if (!tab) return { state: 'navigation' };
   if (tab.status === 'loading') return { state: 'loading' };
   session.lastForegroundRecoveryAt = Date.now();
@@ -346,17 +363,17 @@ async function recoverChzzk(session, previousPlayback) {
       }
     }
     if (!await ownedTab(session)) return { state: 'navigation' };
-    if (!(await getSettings()).autoCollectChzzk) return { state: 'cancelled' };
+    if (!(await getSettings())[flag(platform)]) return { state: 'cancelled' };
     await chrome.tabs.update(session.tabId, { active: true, muted: true, autoDiscardable: false });
     // Recreate an errored/stuck player once per recovery interval, only in our tab.
-    if ((['error', 'stalled', 'missing'].includes(previousPlayback.state) || (session.failures || 0) >= 2) && chrome.tabs.reload) {
+    if (platform === 'chzzk' && (['error', 'stalled', 'missing'].includes(previousPlayback.state) || (session.failures || 0) >= 2) && chrome.tabs.reload) {
       const current = await ownedTab(session);
       if (!current) return { state: 'navigation' };
       if (!current.active) return { state: 'interrupted' };
       if (!(await getSettings()).autoCollectChzzk) return { state: 'cancelled' };
       await chrome.tabs.reload(session.tabId);
     }
-    playback = await startPlayback(session, 'chzzk', previousActive, false, true);
+    playback = await startPlayback(session, platform, previousActive, false, true);
 
   } catch {
     session.diagnostic = { ...session.diagnostic, recovery: 'foreground', reason: 'RecoveryFailure', checkedAt: Date.now() };
@@ -376,12 +393,12 @@ async function recoverChzzk(session, previousPlayback) {
   }
   // Restoring a minimized window can hide the page again. Verify that final state.
   if (playback.state === 'playing' && await ownedTab(session)) {
-    playback = await probe(session, false, 'chzzk');
-    if (!['playing', 'navigation'].includes(playback.state) && (await getSettings()).autoCollectChzzk) {
-      playback = await probe(session, true, 'chzzk');
+    playback = await probe(session, false, platform);
+    if (!['playing', 'navigation'].includes(playback.state) && (await getSettings())[flag(platform)]) {
+      playback = await probe(session, true, platform);
     }
   }
-  session.diagnostic = { platform: 'chzzk', ...playback, recovery: 'foreground',
+  session.diagnostic = { platform, ...playback, recovery: 'foreground',
     focusedWindow: focusedForRecovery, checkedAt: Date.now() };
   return playback;
 }
@@ -546,6 +563,7 @@ async function run() {
             throw error;
           }
         }
+        delete session.usedBrowserGesture;
         Object.assign(session, { tabId: tab.id, url: live.url, liveKey: live.key, campaignId: campaign.id, title: campaign.title, openedAt: Date.now(), failures: 0, lastProgress: campaign.minutes, progressAt: Date.now() });
         if (platform === 'chzzk') resetChzzkObservation(session);
         await persist(state);
@@ -570,8 +588,9 @@ async function run() {
           await chrome.tabs.update(session.tabId, { muted: true, autoDiscardable: false });
         }
       }
-      if (platform === 'chzzk' && !['playing', 'navigation', 'cancelled', 'interrupted', 'loading', 'discarded'].includes(playback.state)) {
-        playback = await recoverChzzk(session, playback);
+      if ((platform === 'chzzk' && !['playing', 'navigation', 'cancelled', 'interrupted', 'loading', 'discarded'].includes(playback.state)) ||
+          (platform === 'twitch' && autoplayDenied(playback))) {
+        playback = await recoverPlayback(session, platform, playback);
       }
       {
         if (playback.state === 'cancelled') { await release(session); state[platform] = { phase: 'off', status: '꺼짐' }; await persist(state); continue; }

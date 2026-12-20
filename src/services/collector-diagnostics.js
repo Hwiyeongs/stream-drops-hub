@@ -108,6 +108,7 @@ export async function getCollectorStatusReport(now = Date.now()) {
       tabOpen, tabOwned, tabMuted, userStopped: state.userStopped === true,
       progressObservationStartedAt: finite(state.progressAt), stalledSince: finite(state.stalledSince),
       playback: { state: PLAYBACK.has(state.diagnostic?.state) ? state.diagnostic.state : null,
+        browserGestureSucceeded: typeof state.usedBrowserGesture === 'boolean' ? state.usedBrowserGesture : null,
         playerSilent: typeof state.diagnostic?.playerSilent === 'boolean' ? state.diagnostic.playerSilent : null,
         reason: REASONS.has(state.diagnostic?.reason) ? state.diagnostic.reason : null,
         checkedAt: finite(state.diagnostic?.checkedAt),

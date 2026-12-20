@@ -893,6 +893,84 @@ test('CHZZK finds its live video and play control inside an open shadow root',as
  finally{globalThis.location=originalLocation;globalThis.document=originalDocument;}
 });
 
+test('Twitch alarm recovers a denied start, checks the hidden player and restores the previous tab',async t=>{
+ data.settings={autoCollectTwitch:true,autoCollectChzzk:false};
+ tabs=[{id:99,active:true,windowId:1,url:'https://example.com'}];
+ const original=chrome.scripting.executeScript,debuggerApi=chrome.debugger;
+ t.after(()=>{chrome.scripting.executeScript=original;chrome.debugger=debuggerApi;});
+ let attached=0,commands=0,detached=0,repaired=false;
+ chrome.scripting.executeScript=async({args,target})=>{
+  const tab=await chrome.tabs.get(target.tabId);
+  assert.equal(args[2],'twitch');assert.equal(tab.mutedInfo.muted,true);
+  if(repaired)assert.equal(tab.active,false);
+  return [{result:repaired?{state:'playing',playerSilent:false}:{state:'blocked',reason:'NotAllowedError'}}];
+ };
+ chrome.debugger={
+  async attach({tabId}){assert.equal(data.collectorState.twitch.tabId,tabId);attached++;},
+  async sendCommand({tabId},method,params){
+   assert.equal((await chrome.tabs.get(tabId)).active,true);
+   assert.equal(method,'Runtime.evaluate');assert.equal(params.userGesture,true);
+   assert.ok(params.expression.endsWith('("https://www.twitch.tv/streamer", true, "twitch")'));
+   repaired=++commands===2;
+   return {result:{value:repaired?{state:'playing',playerSilent:false}:{state:'blocked',reason:'PlayerMuted'}}};
+  },
+  async detach(){detached++;}
+ };
+ await checkCollector();
+ assert.equal(data.collectorState.twitch.usedBrowserGesture,true);
+ assert.equal(data.collectorState.twitch.diagnostic.recovery,'background-check');
+ assert.equal(tabs[0].active,true);
+ await checkCollector();
+ assert.equal(data.collectorState.twitch.phase,'playing');
+ assert.deepEqual([attached,commands,detached],[1,2,1]);
+});
+test('Twitch gesture refuses unowned tabs, non-channel paths and changed state after attaching',async t=>{
+ const {startWithBrowserGesture}=await import('../src/services/auto-collector.js');
+ const original=chrome.debugger;
+ t.after(()=>{chrome.debugger=original;});
+ data.settings={autoCollectTwitch:true};
+ const session={tabId:1,url:'https://www.twitch.tv/streamer'};
+ const tab={id:1,active:true,url:session.url,mutedInfo:{muted:true}};
+ tabs=[tab];
+ let attached=0,detached=0,commands=0,change;
+ chrome.debugger={async attach(){attached++;change();},async detach(){detached++;},async sendCommand(){commands++;}};
+ const run=()=>startWithBrowserGesture(session,'twitch');
+ assert.equal((await run()).state,'navigation');
+ const invalid={...session,url:'https://www.twitch.tv/directory'};
+ data.collectorState={twitch:invalid};tab.url=invalid.url;
+ assert.equal((await startWithBrowserGesture(invalid,'twitch')).state,'navigation');
+ assert.equal(attached,0);
+ for(const [expected,mutate] of [
+  ['navigation',()=>{data.collectorState.twitch.userStopped=true;}],
+  ['navigation',()=>{tab.pendingUrl='https://www.twitch.tv/other';}],
+  ['interrupted',()=>{tab.active=false;}],
+  ['cancelled',()=>{data.settings.autoCollectTwitch=false;}],
+  ['blocked',()=>{tab.mutedInfo.muted=false;}],
+ ]){
+  data.collectorState.twitch={...session};data.settings.autoCollectTwitch=true;
+  Object.assign(tab,{active:true,url:session.url,pendingUrl:null,mutedInfo:{muted:true}});
+  change=mutate;assert.equal((await run()).state,expected);
+ }
+ assert.deepEqual([attached,commands,detached],[5,0,5]);
+});
+test('Twitch retries a later autoplay denial once in foreground and rate limits tab switches',async t=>{
+ data.settings={autoCollectTwitch:true,autoCollectChzzk:false};
+ tabs=[{id:99,active:true,windowId:1,url:'https://example.com'}];
+ await checkCollector();
+ const original=chrome.scripting.executeScript,debuggerApi=chrome.debugger;
+ t.after(()=>{chrome.scripting.executeScript=original;chrome.debugger=debuggerApi;});
+ let repaired=false,attached=0;
+ chrome.scripting.executeScript=async({args})=>[{result:repaired?{state:'playing'}:
+  args[1]?{state:'blocked',reason:'NotAllowedError'}:{state:'paused'}}];
+ chrome.debugger={async attach(){attached++;},async sendCommand(){repaired=true;return {result:{value:{state:'playing'}}};},async detach(){}};
+ data.collectorState.twitch.lastStartAt=0;
+ await checkCollector();
+ assert.equal(data.collectorState.twitch.phase,'playing');assert.equal(tabs[0].active,true);
+ assert.equal(data.collectorState.twitch.diagnostic.recovery,'foreground');
+ repaired=false;actions=[];data.collectorState.twitch.lastStartAt=0;
+ await checkCollector();
+ assert.equal(attached,1);assert.equal(actions.some(([action,v])=>action==='update'&&v.active),false);
+});
 test('gesture playback targets only the owned CHZZK tab and detaches after success',async()=>{
  await checkCollector();const session=data.collectorState.chzzk;const original=chrome.debugger;const commands=[];
  chrome.debugger={async attach(target,version){commands.push(['attach',target,version]);},async sendCommand(target,method,params){commands.push(['command',target,method]);assert.equal(params.userGesture,true);assert.equal(params.awaitPromise,true);assert.equal(params.returnByValue,true);assert.ok(params.expression.includes(JSON.stringify(session.url)));return {result:{value:{state:'playing',muted:false,deltaSeconds:1}}};},async detach(target){commands.push(['detach',target]);}};
